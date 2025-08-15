@@ -1,0 +1,14 @@
+[project]
+name = "scaling-snns"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.10.5",
+    "snntorch",
+    "torch>=2.8.0",
+]
+
+[tool.uv.sources]
+snntorch = { path = "../snntorch", editable = true }
