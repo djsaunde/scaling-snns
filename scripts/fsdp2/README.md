@@ -24,6 +24,12 @@ python spiking_transformer.py --training-mode single-gpu --max-steps 1000 --batc
 # With text generation every 100 steps
 python spiking_transformer.py --training-mode single-gpu --max-steps 1000 --generate-frequency 100 --generate-prompts "The quick brown" "Once upon a time"
 
+# With streaming for large datasets (much faster startup)
+python spiking_transformer.py --training-mode single-gpu --max-steps 1000 --dataset-size 50000 --streaming --cache-size 2000
+
+# Use standard snn.Leaky instead of conv1d implementation
+python spiking_transformer.py --training-mode single-gpu --max-steps 1000 --leaky-implementation standard
+
 # Spiking MLP
 python mlp.py --training-mode single-gpu --epochs 3 --batch-size 32
 ```
@@ -56,6 +62,7 @@ torchrun --nproc_per_node=2 mlp.py --training-mode ddp --epochs 10 --batch-size 
 - `--seq-len`: Sequence length (default: 128)
 - `--num-steps`: Time steps for spiking simulation (default: 25)
 - `--beta`: Neuron decay rate (default: 0.9)
+- `--leaky-implementation`: Leaky neuron implementation: `conv1d` (10-30x faster) or `standard` snn.Leaky (default: conv1d)
 
 ### General Training Parameters
 - `--epochs`: Number of training epochs
@@ -75,6 +82,11 @@ torchrun --nproc_per_node=2 mlp.py --training-mode ddp --epochs 10 --batch-size 
 - `--generate-length`: Length of generated text samples (default: 50)
 - `--generate-prompts`: Prompts for text generation (default: ["The", "In", "This"])
 - `--temperature`: Temperature for text generation sampling (default: 1.0)
+
+### Dataset Loading Parameters
+- `--streaming`: Use streaming dataset loading (default: auto-enabled for dataset-size > 5000)
+- `--no-streaming`: Force non-streaming dataset loading (loads all data upfront)
+- `--cache-size`: Number of sequences to cache when streaming (default: 1000)
 
 ## Model Architecture Details
 

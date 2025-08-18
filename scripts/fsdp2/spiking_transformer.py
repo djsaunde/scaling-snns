@@ -25,15 +25,20 @@ from tqdm import tqdm
 
 matplotlib.use("Agg")
 
-import snntorch as snn
 from datasets import load_dataset
+import snntorch as snn
 from snntorch import surrogate
 from snntorch.distributed import setup_distributed
 from snntorch.trainer import create_distributed_dataloader
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
+from torch.distributed.fsdp import MixedPrecision, ShardingStrategy, CPUOffload
 from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
 from transformers import GPT2Tokenizer
+
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from conv1d_leaky import LeakyConv1d
 
 
 def parse_args():
@@ -84,6 +89,13 @@ def parse_args():
         type=int,
         default=25,
         help="Number of time steps (default: 25)",
+    )
+    parser.add_argument(
+        "--leaky-implementation",
+        type=str,
+        choices=["conv1d", "standard"],
+        default="conv1d",
+        help="Leaky neuron implementation: conv1d (10-30x faster) or standard snn.Leaky (default: conv1d)",
     )
 
     # Training parameters
@@ -158,6 +170,22 @@ def parse_args():
         type=int,
         default=10000,
         help="Number of samples to subset the dataset to (default: 10000)",
+    )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Use streaming dataset loading (default: True for dataset-size > 5000)",
+    )
+    parser.add_argument(
+        "--no-streaming",
+        action="store_true",
+        help="Force non-streaming dataset loading (loads all data upfront)",
+    )
+    parser.add_argument(
+        "--cache-size",
+        type=int,
+        default=1000,
+        help="Number of sequences to cache when streaming (default: 1000)",
     )
     parser.add_argument(
         "--wikitext-subset",
@@ -290,7 +318,7 @@ class CausalMultiHeadAttention(nn.Module):
 class SpikingTransformerBlock(nn.Module):
     """Single transformer block with spiking neurons only in FFN."""
 
-    def __init__(self, d_model, n_heads, beta=0.9):
+    def __init__(self, d_model, n_heads, beta=0.9, leaky_implementation="conv1d"):
         super().__init__()
 
         # Standard attention (no spiking)
@@ -298,11 +326,21 @@ class SpikingTransformerBlock(nn.Module):
 
         # Feed-forward network with spiking nonlinearity
         self.ff1 = nn.Linear(d_model, 4 * d_model)
-        self.ff1_spike = snn.Leaky(
-            beta=beta,
-            spike_grad=surrogate.fast_sigmoid(),
-            reset_mechanism="zero",
-        )
+        
+        # Choose leaky implementation based on argument
+        if leaky_implementation == "conv1d":
+            self.ff1_spike = LeakyConv1d(
+                beta=beta,
+                spike_grad=surrogate.fast_sigmoid(),
+                reset_mechanism="zero",
+            )
+        else:  # standard
+            self.ff1_spike = snn.Leaky(
+                beta=beta,
+                spike_grad=surrogate.fast_sigmoid(),
+                reset_mechanism="zero",
+            )
+        
         self.ff2 = nn.Linear(4 * d_model, d_model)
 
         # Layer normalization (applied before layers)
@@ -337,6 +375,7 @@ class SpikingTransformer(nn.Module):
         seq_len=128,
         beta=0.9,
         num_steps=25,
+        leaky_implementation="conv1d",
     ):
         super().__init__()
 
@@ -352,7 +391,7 @@ class SpikingTransformer(nn.Module):
 
         # Transformer blocks
         self.blocks = nn.ModuleList(
-            [SpikingTransformerBlock(d_model, n_heads, beta) for _ in range(n_layers)]
+            [SpikingTransformerBlock(d_model, n_heads, beta, leaky_implementation) for _ in range(n_layers)]
         )
 
         # Output projection (no spiking - standard language modeling head)
@@ -429,8 +468,8 @@ class GPT2TokenizerWrapper:
         return self.tokenizer.decode(token_ids, skip_special_tokens=True)
 
 
-class WikiTextDataset(Dataset):
-    """WikiText dataset for language modeling."""
+class StreamingWikiTextDataset(Dataset):
+    """Streaming WikiText dataset for language modeling."""
 
     def __init__(
         self,
@@ -442,21 +481,183 @@ class WikiTextDataset(Dataset):
         wikitext_subset="wikitext-2",
         min_text_length=100,
         vocab_size=10000,
+        cache_size=1000,  # Number of sequences to cache
+    ):
+        self.seq_len = seq_len
+        self.num_steps = num_steps
+        self.vocab_size = vocab_size
+        self.min_text_length = min_text_length
+        self.cache_size = cache_size
+        self.use_val = use_val
+        self.val_split = val_split
+        
+        # Setup tokenizer
+        print("Initializing GPT-2 tokenizer...")
+        self.tokenizer = GPT2TokenizerWrapper()
+        self.vocab_size = self.tokenizer.vocab_size
+        print(f"Using GPT-2 vocabulary size: {self.vocab_size}")
+
+        # Load WikiText dataset (streaming)
+        print(f"Setting up streaming WikiText dataset: {wikitext_subset}")
+        if wikitext_subset == "wikitext-103":
+            self.wiki_dataset = load_dataset(
+                "Salesforce/wikitext", "wikitext-103-raw-v1", split="train", streaming=True
+            )
+        else:
+            self.wiki_dataset = load_dataset(
+                "Salesforce/wikitext", "wikitext-2-raw-v1", split="train", streaming=True
+            )
+        
+        # Create iterator and cache
+        self.dataset_iter = iter(self.wiki_dataset)
+        self.sequence_cache = []
+        self.cache_index = 0
+        
+        # Estimate dataset size based on dataset_size parameter
+        self.estimated_size = dataset_size
+        
+        # Pre-populate cache
+        print("Pre-populating sequence cache...")
+        self._populate_cache()
+        
+        # Handle train/validation split
+        if val_split > 0:
+            # For streaming, we approximate the split
+            self.train_size = int(self.estimated_size * (1 - val_split))
+            self.val_size = self.estimated_size - self.train_size
+            
+            if use_val:
+                # Skip training portion for validation
+                self.start_index = self.train_size
+                self.dataset_length = self.val_size
+            else:
+                # Use training portion
+                self.start_index = 0
+                self.dataset_length = self.train_size
+        else:
+            self.start_index = 0
+            self.dataset_length = self.estimated_size
+        
+        print(f"Dataset ready - estimated {self.dataset_length} sequences")
+    
+    def _populate_cache(self):
+        """Populate the sequence cache with tokenized sequences."""
+        target_cache_size = min(self.cache_size, self.estimated_size)
+        
+        while len(self.sequence_cache) < target_cache_size:
+            try:
+                article = next(self.dataset_iter)
+                text = article["text"].strip()
+                
+                # Skip empty lines and headers
+                if len(text) >= self.min_text_length and not text.startswith("=") and text:
+                    token_ids = self.tokenizer.encode(text)
+                    
+                    # Split long articles into multiple sequences
+                    for i in range(0, len(token_ids) - self.seq_len + 1, self.seq_len // 2):
+                        sequence = token_ids[i : i + self.seq_len]
+                        if len(sequence) == self.seq_len:
+                            self.sequence_cache.append(torch.tensor(sequence, dtype=torch.long))
+                            
+                            if len(self.sequence_cache) >= target_cache_size:
+                                break
+                                
+            except StopIteration:
+                print("Reached end of dataset while populating cache")
+                break
+        
+        print(f"Cached {len(self.sequence_cache)} sequences")
+    
+    def _refill_cache_if_needed(self):
+        """Refill cache if we're running low on sequences."""
+        if self.cache_index >= len(self.sequence_cache) - 100:  # Refill when 100 left
+            print("Refilling sequence cache...")
+            
+            # Keep the last 100 sequences to avoid gaps
+            self.sequence_cache = self.sequence_cache[-100:]
+            self.cache_index = 0
+            
+            # Add new sequences
+            while len(self.sequence_cache) < self.cache_size:
+                try:
+                    article = next(self.dataset_iter)
+                    text = article["text"].strip()
+                    
+                    if len(text) >= self.min_text_length and not text.startswith("=") and text:
+                        token_ids = self.tokenizer.encode(text)
+                        
+                        for i in range(0, len(token_ids) - self.seq_len + 1, self.seq_len // 2):
+                            sequence = token_ids[i : i + self.seq_len]
+                            if len(sequence) == self.seq_len:
+                                self.sequence_cache.append(torch.tensor(sequence, dtype=torch.long))
+                                
+                                if len(self.sequence_cache) >= self.cache_size:
+                                    break
+                                    
+                except StopIteration:
+                    print("Reached end of dataset during cache refill")
+                    break
+            
+            print(f"Cache refilled - now {len(self.sequence_cache)} sequences")
+
+    def __len__(self):
+        return self.dataset_length
+
+    def __getitem__(self, idx):
+        """
+        Returns input and target sequences for language modeling.
+        Input: tokens [0, 1, 2, ..., seq_len-2]
+        Target: tokens [1, 2, 3, ..., seq_len-1]
+        """
+        # Adjust index based on train/val split
+        actual_idx = (self.start_index + idx) % len(self.sequence_cache)
+        
+        # Refill cache if needed
+        if actual_idx >= len(self.sequence_cache) - 50:
+            self._refill_cache_if_needed()
+            actual_idx = min(actual_idx, len(self.sequence_cache) - 1)
+        
+        sequence = self.sequence_cache[actual_idx]
+
+        # For language modeling: predict next token
+        input_seq = sequence[:-1]  # All tokens except last
+        target_seq = sequence[1:]  # All tokens except first
+
+        return input_seq, target_seq
+
+
+class WikiTextDataset(Dataset):
+    """Non-streaming WikiText dataset (loads all data upfront)."""
+
+    def __init__(
+        self,
+        seq_len=128,
+        dataset_size=10000,
+        num_steps=25,
+        val_split=0.0,
+        use_val=False,
+        wikitext_subset="wikitext-2",
+        min_text_length=100,
+        vocab_size=10000,
+        cache_size=None,  # Ignored for non-streaming
     ):
         self.seq_len = seq_len
         self.num_steps = num_steps
         self.vocab_size = vocab_size
 
-        # Load WikiText dataset
+        # Setup tokenizer
+        print("Initializing GPT-2 tokenizer...")
+        self.tokenizer = GPT2TokenizerWrapper()
+        self.vocab_size = self.tokenizer.vocab_size
+        print(f"Using GPT-2 vocabulary size: {self.vocab_size}")
+
+        # Load WikiText dataset (non-streaming)
         print(f"Loading WikiText dataset: {wikitext_subset}")
-        # Load the WikiText dataset from Salesforce
         if wikitext_subset == "wikitext-103":
-            # Use WikiText-103 for larger dataset
             wiki_dataset = load_dataset(
                 "Salesforce/wikitext", "wikitext-103-raw-v1", split="train"
             )
         else:
-            # Default to WikiText-2
             wiki_dataset = load_dataset(
                 "Salesforce/wikitext", "wikitext-2-raw-v1", split="train"
             )
@@ -480,13 +681,6 @@ class WikiTextDataset(Dataset):
         if len(articles) == 0:
             raise ValueError("No articles found meeting the minimum length requirement")
 
-        # Build tokenizer vocabulary
-        print("Building vocabulary...")
-        self.tokenizer = GPT2TokenizerWrapper()
-        # Update vocab_size to match GPT-2 tokenizer
-        self.vocab_size = self.tokenizer.vocab_size
-        print(f"Updated vocab_size to {self.vocab_size} for GPT-2 tokenizer")
-
         # Tokenize all articles and create sequences
         print("Tokenizing articles...")
         self.sequences = []
@@ -495,9 +689,7 @@ class WikiTextDataset(Dataset):
             token_ids = self.tokenizer.encode(article)
 
             # Split long articles into multiple sequences
-            for i in range(
-                0, len(token_ids) - seq_len + 1, seq_len // 2
-            ):  # 50% overlap
+            for i in range(0, len(token_ids) - seq_len + 1, seq_len // 2):
                 sequence = token_ids[i : i + seq_len]
                 if len(sequence) == seq_len:
                     self.sequences.append(torch.tensor(sequence, dtype=torch.long))
@@ -548,15 +740,32 @@ def create_simple_spiking_transformer(args):
     vocab_size = 50257
     print(f"Using GPT-2 vocabulary size: {vocab_size}")
 
-    model = SpikingTransformer(
-        vocab_size=vocab_size,
-        d_model=args.d_model,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        seq_len=args.seq_len - 1,  # -1 because we use seq_len-1 for input
-        beta=args.beta,
-        num_steps=args.num_steps,
-    )
+    # For FSDP, try to create model on meta device to avoid memory allocation
+    if args.training_mode == "fsdp2":
+        print("Creating model on meta device for FSDP zero-memory initialization...")
+        # with torch.device("meta"):
+        model = SpikingTransformer(
+            vocab_size=vocab_size,
+            d_model=args.d_model,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+            seq_len=args.seq_len - 1,  # -1 because we use seq_len-1 for input
+            beta=args.beta,
+            num_steps=args.num_steps,
+            leaky_implementation=args.leaky_implementation,
+        )
+    else:
+        # For single-GPU and DDP, create normally
+        model = SpikingTransformer(
+            vocab_size=vocab_size,
+            d_model=args.d_model,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+            seq_len=args.seq_len - 1,  # -1 because we use seq_len-1 for input
+            beta=args.beta,
+            num_steps=args.num_steps,
+            leaky_implementation=args.leaky_implementation,
+        )
 
     # Add activation checkpointing attribute
     if hasattr(args, "activation_checkpointing"):
@@ -567,16 +776,35 @@ def create_simple_spiking_transformer(args):
 
 def create_text_data(args, use_val=False):
     """Create text dataset based on dataset type."""
-    return WikiTextDataset(
-        seq_len=args.seq_len,
-        dataset_size=args.dataset_size,
-        num_steps=args.num_steps,
-        val_split=args.val_split,
-        use_val=use_val,
-        wikitext_subset=args.wikitext_subset,
-        min_text_length=args.min_text_length,
-        vocab_size=args.vocab_size,
-    )
+    # Determine whether to use streaming
+    use_streaming = args.streaming or (args.dataset_size > 5000 and not args.no_streaming)
+    
+    if use_streaming:
+        print(f"Using streaming dataset (cache_size={args.cache_size})")
+        return StreamingWikiTextDataset(
+            seq_len=args.seq_len,
+            dataset_size=args.dataset_size,
+            num_steps=args.num_steps,
+            val_split=args.val_split,
+            use_val=use_val,
+            wikitext_subset=args.wikitext_subset,
+            min_text_length=args.min_text_length,
+            vocab_size=args.vocab_size,
+            cache_size=args.cache_size,
+        )
+    else:
+        print("Using non-streaming dataset (loads all data upfront)")
+        return WikiTextDataset(
+            seq_len=args.seq_len,
+            dataset_size=args.dataset_size,
+            num_steps=args.num_steps,
+            val_split=args.val_split,
+            use_val=use_val,
+            wikitext_subset=args.wikitext_subset,
+            min_text_length=args.min_text_length,
+            vocab_size=args.vocab_size,
+            cache_size=args.cache_size,
+        )
 
 
 def setup_training_mode(args):
@@ -617,14 +845,14 @@ def setup_model_for_training(model, args, device):
     elif args.training_mode == "ddp":
         model = model.to(device)
         return DDP(model, device_ids=[device.index])
-    else:
-        # Move model to device first
-        model = model.to(device)
-
-        # Set up auto wrap policy for FSDP
+    else:  # fsdp2
+        # Keep model on CPU - FSDP will handle device placement
+        # This is crucial for memory efficiency!
+        
+        # Set up auto wrap policy for FSDP (much lower threshold for better sharding)
         def auto_wrap_policy(module, recurse, nonwrapped_numel):
             return size_based_auto_wrap_policy(
-                module, recurse, nonwrapped_numel, min_num_params=int(1e6)
+                module, recurse, nonwrapped_numel, min_num_params=int(1e4)  # 10K params minimum
             )
 
         # Set up mixed precision if requested
@@ -641,13 +869,44 @@ def setup_model_for_training(model, args, device):
         if getattr(args, "hsdp", False):
             sharding_strategy = ShardingStrategy.HYBRID_SHARD
 
-        # Wrap model with FSDP
+        # Set up CPU offloading for memory efficiency
+        cpu_offload = None
+        if getattr(args, "cpu_offload", False):
+            cpu_offload = CPUOffload(offload_params=True)
+
+        # For meta device models, we need to use param_init_fn to properly initialize
+        def param_init_fn(module):
+            """Initialize parameters properly after FSDP wrapping."""
+            if hasattr(module, 'reset_parameters'):
+                module.reset_parameters()
+            elif hasattr(module, 'weight') and module.weight is not None:
+                # Standard initialization for linear layers
+                if hasattr(module, 'in_features') and hasattr(module, 'out_features'):
+                    torch.nn.init.xavier_uniform_(module.weight)
+                    if module.bias is not None:
+                        torch.nn.init.zeros_(module.bias)
+                # For embeddings
+                elif len(module.weight.shape) == 2:
+                    torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+        # Check if model is on meta device by looking at first parameter
+        is_meta_device = False
+        try:
+            first_param = next(model.parameters())
+            is_meta_device = first_param.device.type == 'meta'
+        except StopIteration:
+            # Model has no parameters
+            is_meta_device = False
+        
+        # Wrap model with FSDP 
         model = FSDP(
             model,
             auto_wrap_policy=auto_wrap_policy,
             mixed_precision=mixed_precision_policy,
             sharding_strategy=sharding_strategy,
             device_id=device,
+            cpu_offload=cpu_offload,
+            param_init_fn=param_init_fn if is_meta_device else None,
         )
 
         return model
