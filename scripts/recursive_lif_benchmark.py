@@ -1,10 +1,11 @@
+import time
+import warnings
+
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
-import matplotlib.pyplot as plt
-import time
-import warnings
 
 warnings.filterwarnings("ignore")
 
@@ -213,27 +214,31 @@ class LIFRecursive(nn.Module):
         # Process each batch item separately
         for b in range(batch_size):
             voltage_b = voltage_response[b]
-            
+
             # Compute decay factors for each time step
-            time_steps = torch.arange(seq_length, device=device, dtype=torch.float32) * self.dt
+            time_steps = (
+                torch.arange(seq_length, device=device, dtype=torch.float32) * self.dt
+            )
             decays = torch.exp(-time_steps / self.tau)
-            
+
             # Apply recursive spike detection
             spikes_b = self._rec_spike(voltage_b, self.threshold, decays)
-            
+
             # Calculate final voltage after resets
             final_voltage_b = voltage_b.clone()
             spike_indices = torch.nonzero(spikes_b, as_tuple=True)[0]
-            
+
             for spike_idx in spike_indices:
                 # Subtract reset effect from spike_idx onwards
                 reset_length = seq_length - spike_idx
                 if reset_length > 0:
                     reset_decay = self.threshold * torch.exp(
-                        -torch.arange(reset_length, device=device, dtype=torch.float32) * self.dt / self.tau
+                        -torch.arange(reset_length, device=device, dtype=torch.float32)
+                        * self.dt
+                        / self.tau
                     )
                     final_voltage_b[spike_idx:] -= reset_decay
-            
+
             final_voltage[b] = final_voltage_b
             final_spikes[b] = spikes_b
 
@@ -243,17 +248,19 @@ class LIFRecursive(nn.Module):
         """Calculate voltage response without considering threshold crossings."""
         batch_size, seq_length = input_current.shape
         device = input_current.device
-        
+
         voltage = torch.zeros_like(input_current)
-        
+
         # Process each batch separately
         for b in range(batch_size):
             v = v_init
             for t in range(seq_length):
                 # LIF dynamics without reset
-                v = self.alpha * v + self.resistance * input_current[b, t] * (1 - self.alpha)
+                v = self.alpha * v + self.resistance * input_current[b, t] * (
+                    1 - self.alpha
+                )
                 voltage[b, t] = v
-        
+
         return voltage
 
     def _rec_spike(self, voltage_response, threshold, decays):
@@ -261,33 +268,33 @@ class LIFRecursive(nn.Module):
         # Find first threshold crossing
         spike_mask = voltage_response >= threshold
         spike_indices = torch.nonzero(spike_mask, as_tuple=True)[0]
-        
+
         if len(spike_indices) == 0:
             # No spikes
             return torch.zeros_like(voltage_response)
-        
+
         s = spike_indices[0]  # First spike location
-        
+
         # Create result with spike at position s
         result_spikes = torch.zeros_like(voltage_response)
         result_spikes[s] = 1.0
-        
+
         # Base case: spike at end
         if s == len(voltage_response) - 1:
             return result_spikes
-        
+
         # Recursive case: process remaining voltage after reset
         remaining_length = len(voltage_response) - s
         # Use correct decay indexing: decay from spike time onwards
         reset_decay = voltage_response[s] * decays[:remaining_length]
         updated_voltage_response = voltage_response[s:] - reset_decay
-        
+
         # Recursively find spikes in the updated voltage
         remaining_spikes = self._rec_spike(updated_voltage_response, threshold, decays)
-        
+
         # Add remaining spikes to result
         result_spikes[s:] += remaining_spikes
-        
+
         return result_spikes
 
 
@@ -360,12 +367,16 @@ def accuracy_test(tau: float = 20.0, dt: float = 1.0, seq_length: int = 200):
         # Calculate errors vs iterative (reference)
         conv_voltage_mse = F.mse_loss(v_conv, v_iter).item()
         conv_spike_accuracy = (s_conv == s_iter).float().mean().item()
-        
+
         rec_voltage_mse = F.mse_loss(v_rec, v_iter).item()
         rec_spike_accuracy = (s_rec == s_iter).float().mean().item()
 
-        print(f"  Conv1D vs Iter - Voltage MSE: {conv_voltage_mse:.6f}, Spike Accuracy: {conv_spike_accuracy:.4f}")
-        print(f"  Recursive vs Iter - Voltage MSE: {rec_voltage_mse:.6f}, Spike Accuracy: {rec_spike_accuracy:.4f}")
+        print(
+            f"  Conv1D vs Iter - Voltage MSE: {conv_voltage_mse:.6f}, Spike Accuracy: {conv_spike_accuracy:.4f}"
+        )
+        print(
+            f"  Recursive vs Iter - Voltage MSE: {rec_voltage_mse:.6f}, Spike Accuracy: {rec_spike_accuracy:.4f}"
+        )
 
 
 def performance_benchmark():

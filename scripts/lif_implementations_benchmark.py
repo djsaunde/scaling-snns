@@ -1,10 +1,11 @@
-import torch
-import torch.nn.functional as F
-import numpy as np
-import matplotlib.pyplot as plt
 import time
 import warnings
+
+import matplotlib.pyplot as plt
+import numpy as np
 import snntorch as snn
+import torch
+import torch.nn.functional as F
 from snntorch import utils
 
 warnings.filterwarnings("ignore")
@@ -46,12 +47,32 @@ def generate_test_inputs(
     elif input_type == "noise":
         # White noise
         inputs = torch.randn(seq_length, batch_size) * 0.5 + 1.0
-    
+
     elif input_type == "spiking":
         # Spike train input (0s and 1s) with varied spike patterns
         inputs = torch.zeros(seq_length, batch_size)
         # Create a pattern with spikes at regular intervals, some bursts, and some isolated spikes
-        spike_times = [10, 15, 16, 25, 35, 45, 50, 55, 65, 75, 76, 77, 90, 110, 130, 150, 170, 175, 190]
+        spike_times = [
+            10,
+            15,
+            16,
+            25,
+            35,
+            45,
+            50,
+            55,
+            65,
+            75,
+            76,
+            77,
+            90,
+            110,
+            130,
+            150,
+            170,
+            175,
+            190,
+        ]
         for spike_time in spike_times:
             if spike_time < seq_length:
                 # Use amplitude > 0 for spikes (could be 1.0 or higher for stronger effect)
@@ -83,12 +104,12 @@ def accuracy_test(beta: float = 0.5, seq_length: int = 200):
         with torch.no_grad():
             # Reset hidden states
             utils.reset(leaky_conv1d)
-            
+
             spk_conv1d, mem_conv1d = leaky_conv1d(inputs)
-            
+
             # Reset for fair comparison
             utils.reset(leaky)
-            
+
             spk_leaky, mem_leaky = leaky(inputs)
 
         # Calculate errors - need to handle different output formats
@@ -96,7 +117,7 @@ def accuracy_test(beta: float = 0.5, seq_length: int = 200):
         # So we need to process Leaky iteratively
         spk_leaky_seq = torch.zeros_like(spk_conv1d)
         mem_leaky_seq = torch.zeros_like(mem_conv1d)
-        
+
         utils.reset(leaky)
         mem_state = None
         for t in range(seq_length):
@@ -155,7 +176,7 @@ def performance_benchmark():
         with torch.no_grad():
             utils.reset(leaky_conv1d)
             leaky_conv1d(inputs)
-            
+
             utils.reset(leaky)
             mem_state = None
             for t in range(seq_length):
@@ -288,7 +309,7 @@ def visualize_comparison():
             utils.reset(leaky)
             spk_leaky_seq = torch.zeros_like(spk_conv1d)
             mem_leaky_seq = torch.zeros_like(mem_conv1d)
-            
+
             mem_state = None
             for t in range(seq_length):
                 spk_t, mem_state = leaky(inputs[t], mem_state)
@@ -306,7 +327,9 @@ def visualize_comparison():
 
         # Plot voltages and spikes
         indices = (1, i) if len(input_types) > 1 else (1,)
-        axes[*indices].plot(t, mem_conv1d[:, 0].numpy(), "b-", label="LeakyConv1d", linewidth=2)
+        axes[*indices].plot(
+            t, mem_conv1d[:, 0].numpy(), "b-", label="LeakyConv1d", linewidth=2
+        )
         axes[*indices].plot(
             t,
             mem_leaky_seq[:, 0].numpy(),
